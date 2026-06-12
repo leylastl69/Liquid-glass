@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>iOS Liquid Glass Simulation - Aras</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body, html { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+        .ui-overlay {
+            position: absolute;
+            top: 30px;
+            left: 30px;
+            color: rgba(255, 255, 255, 0.8);
+            pointer-events: none;
+            z-index: 10;
+        }
+        .ui-overlay h1 { font-size: 24px; font-weight: 400; letter-spacing: -0.5px; margin-bottom: 5px; }
+        .ui-overlay p { font-size: 14px; color: rgba(255, 255, 255, 0.5); }
+    </style>
+</head>
+<body>
+
+    <div class="ui-overlay">
+        <h1>Liquid Glass OS</h1>
+        <p>Ekrana dokunarak sıvıyı yönlendir.</p>
+    </div>
+
+    <canvas id="glCanvas"></canvas>
+
+    <script id="vs" type="x-shader/x-vertex">
+        attribute vec2 position;
+        varying vec2 vUv;
+        void main() {
+            vUv = position * 0.5 + 0.5;
+            vUv.y = 1.0 - vUv.y; // Y aksını düzelt
+            gl_Position = vec4(position, 0.0, 1.0);
+        }
+    </script>
+
+    <script id="fs" type="x-shader/x-fragment">
+        precision highp float;
+        varying vec2 vUv;
+        
+        uniform vec2 u_resolution;
+        uniform vec2 u_mouse;
+        uniform float u_time;
+        uniform float u_is_touching;
+
+        // Profesyonel Arka Plan Üretici (Procedural Aurora/Mesh Gradient)
+        vec3 getBackground(vec2 uv) {
+            float t = u_time * 0.4;
+            vec2 uv1 = uv + vec2(sin(t + uv.y * 3.0), cos(t + uv.x * 2.0)) * 0.2;
+            vec2 uv2 = uv - vec2(cos(t - uv.y * 2.0), sin(t + uv.x * 3.0)) * 0.3;
+            
+            vec3 col1 = vec3(0.1, 0.4, 0.9) * (1.0 - distance(uv1, vec2(0.2, 0.8)));
+            vec3 col2 = vec3(0.8, 0.2, 0.6) * (1.0 - distance(uv2, vec2(0.8, 0.3)));
+            vec3 col3 = vec3(0.1, 0.8, 0.6) * (1.0 - distance(uv1, vec2(0.5, 0.2)));
+            vec3 base = vec3(0.05, 0.05, 0.1);
+            
+            return clamp(base + col1 + col2 + col3, 0.0, 1.0);
+        }
+
+        void main() {
+            vec2 uv = gl_FragCoord.xy / u_resolution.xy;
+            float aspect = u_resolution.x / u_resolution.y;
+            
+            // Koordinat sistemini ekran oranına göre düzeltme
+            vec2 st = uv;
+            st.x *= aspect;
+            
+            // Dinamik hedef belirleme: Dokunulmuyorsa otonom hareket et
+            vec2 target;
+            if(u_is_touching > 0.5) {
+                target = u_mouse / u_resolution.xy;
+            } else {
+                target = vec2(
+                    0.5 + sin(u_time * 1.2) * 0.25,
+                    0.5 + cos(u_time * 1.5) * 0.25
+                );
+            }
+            target.x *= aspect;
+
+            // Sıvı Damlası Geometrisi (Metaball / Sıvılaşmış Yapı)
+            float dist = distance(st, target);
+            float radius = 0.18; // Damla boyutu
+            float edge = 0.08;   // Yüzey gerilimi yumuşaklığı
+
+            vec3 finalColor;
+
+            if (dist < radius + edge) {
+                // Yumuşak geçiş alanı hesabı (Sıvı yüzey eğrisi)
+                float h = smoothstep(radius + edge, radius - edge, dist);
+                
+                // 3 Boyutlu Yüzey Normali Üretme (Hemisphere Normal Map)
+                vec2 normalXY = (st - target) * h * 6.0;
+                vec3 normal = normalize(vec3(normalXY, 1.0 - h));
+
+                // 1. GERÇEKÇİ IŞIK KIRILMASI (Refraction)
+                // Normal vektörünü baz alarak arkadaki görüntünün UV koordinatını büküyoruz
+                vec2 refractedUV = uv - normal.xy * 0.09 * h;
+                vec3 refractedBg = getBackground(refractedUV);
+
+                // 2. FRESNEL ETKİSİ (Kenar Parlaması)
+                // Bakış açısı dikliğini kaybettikçe kenarlarda cam yansıması artar
+                float fresnel = pow(1.0 - max(dot(normal, vec3(0.0, 0.0, 1.0)), 0.0), 3.0);
+                vec3 edgeGlaze = vec3(1.0, 1.0, 1.0) * fresnel * 0.4;
+
+                // 3. SPEKÜLER PARLAMA (Specular Highlight)
+                // Sol üst köşeden vuran sanal ışık
+                vec3 lightDir = normalize(vec3(-0.5, 0.5, 1.0));
+                float specular = pow(max(dot(reflect(-lightDir, normal), vec3(0.0, 0.0, 1.0)), 0.0), 32.0);
+                vec3 specHighlight = vec3(1.0) * specular * 0.8 * h;
+
+                // 4. İÇ GÖLGE VE DERİNLİK
+                // Camın kalınlığını hissettirmek için derinlik karanlığı
+                refractedBg *= (1.0 - (1.0 - h) * 0.2);
+
+                // Katmanları Birleştirme
+                finalColor = refractedBg + edgeGlaze + specHighlight;
+                
+                // Dış Yumuşak Gölge (Drop Shadow) entegrasyonu
+                float shadow = smoothstep(radius + edge + 0.05, radius - edge, dist);
+                finalColor = mix(getBackground(uv) * 0.75, finalColor, h);
+
+            } else {
+                // Damlanın dışındaki alan standart arka planı çizer
+                finalColor = getBackground(uv);
+            }
+
+            gl_FragColor = vec4(finalColor, 1.0);
+        }
+    </script>
+
+    <script>
+        const canvas = document.getElementById('glCanvas');
+        const gl = canvas.getContext('webgl');
+
+        if (!gl) {
+            alert('WebGL desteklenmiyor!');
+        }
+
+        // Shader derleme fonksiyonu
+        function createShader(gl, type, source) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                console.error(gl.getShaderInfoLog(shader));
+                gl.deleteShader(shader);
+                return null;
+            }
+            return shader;
+        }
+
+        // Programı bağlama
+        const vsSource = document.getElementById('vs').text;
+        const fsSource = document.getElementById('fs').text;
+        const vertexShader = createShader(gl, gl.VERTEX_SHADER, vsSource);
+        const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fsSource);
+
+        const program = gl.createProgram();
+        gl.attachShader(program, vertexShader);
+        gl.attachShader(program, fragmentShader);
+        gl.linkProgram(program);
+
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            console.error('Program yüklenemedi.');
+        }
+
+        gl.useProgram(program);
+
+        // Quad (Ekranı kaplayan iki üçgen düzlem)
+        const positionBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+            -1, -1,   1, -1,  -1,  1,
+            -1,  1,   1, -1,   1,  1,
+        ]), gl.STATIC_DRAW);
+
+        const positionLocation = gl.getAttribLocation(program, 'position');
+        gl.enableVertexAttribArray(positionLocation);
+        gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+
+        // Uniform lokasyonları
+        const resLocation = gl.getUniformLocation(program, 'u_resolution');
+        const mouseLocation = gl.getUniformLocation(program, 'u_mouse');
+        const timeLocation = gl.getUniformLocation(program, 'u_time');
+        const touchLocation = gl.getUniformLocation(program, 'u_is_touching');
+
+        let mouseX = 0, mouseY = 0, isTouching = 0;
+
+        // Ekran boyutlandırma yönetimi
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            gl.viewport(0, 0, canvas.width, canvas.height);
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // MOBİL VE DOKUNMATİK DOSTU ETKİLEŞİM (Pointer Events)
+        // Bu dinleyiciler hem fare tıklamasını hem de doğrudan ekrana dokunmayı (Touch) yakalar.
+        window.addEventListener('pointerdown', (e) => {
+            isTouching = 1.0;
+            updateMouse(e);
+        });
+
+        window.addEventListener('pointermove', (e) => {
+            if(isTouching === 1.0) updateMouse(e);
+        });
+
+        window.addEventListener('pointerup', () => {
+            isTouching = 0.0;
+        });
+
+        function updateMouse(e) {
+            mouseX = e.clientX;
+            mouseY = canvas.height - e.clientY; // WebGL'de Y koordinatı aşağıdan yukarıya doğrudur
+        }
+
+        // Render Döngüsü (60 FPS)
+        function render(time) {
+            time *= 0.001; // Saniyeye çevir
+
+            gl.uniform2f(resLocation, canvas.width, canvas.height);
+            gl.uniform2f(mouseLocation, mouseX, mouseY);
+            gl.uniform1f(timeLocation, time);
+            gl.uniform1f(touchLocation, isTouching);
+
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+            requestAnimationFrame(render);
+        }
+
+        requestAnimationFrame(render);
+    </script>
+</body>
+</html>
